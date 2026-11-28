@@ -421,6 +421,39 @@ SyncReport SyncEngine::pullAnnotationsFor(const std::string& attachmentKey,
     return rep;
 }
 
+bool SyncEngine::pullDeletedAnnotations(const std::string& attachmentKey, int64_t since,
+                                        std::vector<std::string>& keysOut, UserError* err) {
+    keysOut.clear();
+    const int64_t own = libId_;
+    libId_ = lib_.libraryOf(attachmentKey).value_or(own);
+    struct Restore {
+        int64_t& id;
+        int64_t was;
+        ~Restore() { id = was; }
+    } restore{libId_, own};
+    try {
+        scope();
+        auto gone = api_.deleted(since, err);
+        if (!gone) return false;
+        if (gone->items.size() > kMaxDeletedKeys) {
+            if (err) *err = UserError{ErrorKind::Other, "Zotero lists too many deletions.", ""};
+            return false;
+        }
+        SyncReport rep;
+        auto tx = lib_.begin();
+        for (const auto& key : gone->items) {
+            if (foreign(key)) continue;
+            if (lib_.annotation(key)) removeKey(key, rep);  // annotations only: files and items are a full pull's
+        }
+        tx.commit();
+        keysOut = std::move(gone->items);
+    } catch (const DbError&) {
+        if (err) *err = lib_.lastError();
+        return false;
+    }
+    return true;
+}
+
 void SyncEngine::setAllHighlightsOffline(bool on) {
     auto tx = lib_.begin();
     lib_.setAllAnnotationsOffline(on);

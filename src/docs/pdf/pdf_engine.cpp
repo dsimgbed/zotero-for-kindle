@@ -1303,3 +1303,98 @@ extern "C" __attribute__((visibility("default"))) bool zk_pdf_inspect_pages(cons
     }
 }
 
+
+// Text under rects given in PDF user space on one page (a highlight's rects), as the reader's
+// selection would copy it: the characters whose centre is inside a rect, line by line.
+extern "C" __attribute__((visibility("default"))) bool zk_pdf_text_in_rects(const char* path, int pageIndex,
+                                                                            const double* rects, int rectCount,
+                                                                            char* out, size_t outCap, char* errBuf,
+                                                                            size_t errCap) {
+    if (errBuf && errCap > 0) errBuf[0] = '\0';
+    if (out && outCap > 0) out[0] = '\0';
+    try {
+        if (!path || !*path || !rects || rectCount <= 0 || !out || outCap < 2 || pageIndex < 0) {
+            copyPdfErr(errBuf, errCap, "bad arguments");
+            return false;
+        }
+        if (::access(path, R_OK) != 0) {
+            copyPdfErr(errBuf, errCap, "PDF file is missing or unreadable");
+            return false;
+        }
+        fz_context* fz = fz_new_context(nullptr, nullptr, zk::PdfEngine::kTextStoreBytes);
+        if (!fz) {
+            copyPdfErr(errBuf, errCap, "no MuPDF context");
+            return false;
+        }
+        fz_register_document_handlers(fz);
+        fz_document* doc = openPdfDocSafe(fz, path, errBuf, errCap);
+        if (!doc) {
+            fz_drop_context(fz);
+            return false;
+        }
+        std::string text;
+        volatile bool ok = true;
+        fz_page* p = nullptr;
+        fz_stext_page* st = nullptr;
+        fz_var(p);
+        fz_var(st);
+        fz_try(fz) {
+            if (fz_needs_password(fz, doc) || pageIndex >= fz_count_pages(fz, doc)) fz_throw(fz, FZ_ERROR_GENERIC, "no such page");
+            p = fz_load_page(fz, doc, pageIndex);
+            fz_rect media = fz_empty_rect;
+            fz_matrix userToPage = fz_identity;
+            if (pdf_page* pp = pdf_page_from_fz_page(fz, p)) pdf_page_transform(fz, pp, &media, &userToPage);
+            std::vector<fz_rect> boxes;
+            for (int i = 0; i < rectCount; ++i) {
+                const double* r = rects + 4 * i;
+                boxes.push_back(fz_transform_rect(fz_make_rect(static_cast<float>(r[0]), static_cast<float>(r[1]),
+                                                               static_cast<float>(r[2]), static_cast<float>(r[3])),
+                                                  userToPage));
+            }
+            st = fz_new_stext_page_from_page(fz, p, nullptr);
+            for (fz_stext_block* b = st->first_block; b; b = b->next) {
+                if (b->type != FZ_STEXT_BLOCK_TEXT) continue;
+                for (fz_stext_line* l = b->u.t.first_line; l; l = l->next) {
+                    std::string line;
+                    for (fz_stext_char* c = l->first_char; c; c = c->next) {
+                        const fz_rect cr = fz_rect_from_quad(c->quad);
+                        const fz_point mid = fz_make_point((cr.x0 + cr.x1) / 2, (cr.y0 + cr.y1) / 2);
+                        bool in = false;
+                        for (const fz_rect& r : boxes) in = in || fz_is_point_inside_rect(mid, r);
+                        if (!in) continue;
+                        char u8[8];
+                        line.append(u8, static_cast<size_t>(fz_runetochar(u8, c->c)));
+                    }
+                    if (line.empty()) continue;
+                    if (!text.empty()) {
+                        if (text.back() == '-' && std::islower(static_cast<unsigned char>(line[0]))) text.pop_back();
+                        else text += ' ';
+                    }
+                    text += line;
+                }
+            }
+        }
+        fz_always(fz) {
+            fz_drop_stext_page(fz, st);
+            fz_drop_page(fz, p);
+        }
+        fz_catch(fz) {
+            copyPdfErr(errBuf, errCap, fz_caught_message(fz));
+            ok = false;
+        }
+        fz_drop_document(fz, doc);
+        fz_drop_context(fz);
+        if (!ok) return false;
+        text = zk::normaliseAnnotationText(text);
+        if (text.size() >= outCap) {  // cut on a character boundary
+            size_t n = outCap - 1;
+            while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) --n;
+            text.resize(n);
+        }
+        std::snprintf(out, outCap, "%s", text.c_str());
+        return true;
+    } catch (...) {
+        copyPdfErr(errBuf, errCap, "unexpected PDF text error");
+        return false;
+    }
+}

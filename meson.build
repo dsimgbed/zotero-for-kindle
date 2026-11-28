@@ -326,7 +326,7 @@ pdf_link_args = []
 if host_machine.system() == 'darwin'
   module_link_args += ['-Wl,-exported_symbol,_zk_*_engine_create']
   epub_link_args = ['-Wl,-exported_symbol,_zk_epub_doc_cache_close']  # the account session closes crengine's cache
-  pdf_link_args = ['-Wl,-exported_symbol,_zk_pdf_inspect_pages']
+  pdf_link_args = ['-Wl,-exported_symbol,_zk_pdf_inspect_pages', '-Wl,-exported_symbol,_zk_pdf_text_in_rects']
 else
   module_link_args += ['-Wl,-Bsymbolic', '-Wl,--version-script=' + meson.project_source_root() / 'src/docs/zk-engine.map']
 endif

@@ -21,6 +21,9 @@ struct ZkPdfPageMetrics {
 
 using ZkPdfInspectCb = void (*)(const ZkPdfPageMetrics*, void*);
 using ZkPdfInspectFn = bool (*)(const char* path, ZkPdfInspectCb cb, void* ctx, char* errBuf, size_t errCap);
+// Text inside `rectCount` rects ([x0,y0,x1,y1] each, PDF user space) of one page, UTF-8 into `out`.
+using ZkPdfTextFn = bool (*)(const char* path, int pageIndex, const double* rects, int rectCount, char* out,
+                             size_t outCap, char* errBuf, size_t errCap);
 
 }  // extern "C"
 

@@ -80,7 +80,8 @@ int usage() {
                  "  | annotate-test-cleanup\n"
                  "  | export-index <outPath>\n"
                  "  | pdf-info <attachmentKey> [--fetch]\n"
-                 "  | ink-pull <attachmentKey> [--local-only]\n"
+                 "  | capabilities\n"
+                 "  | ink-pull <attachmentKey> [--local-only] [--deleted-since N]\n"
                  "  | ink-upsert <attachmentKey> <inputJsonPath>\n");
     return 2;
 }
@@ -198,10 +199,16 @@ int main(int argc, char** argv) {
     }
     if (args.empty()) return usage();
     const std::string cmd = args[0];
+    if (cmd == "capabilities") {  // needs no account, library or network
+        if (args.size() != 1) return usage();
+        std::printf("%s\n", zkSyncCapabilitiesJson().c_str());
+        return 0;
+    }
 
     const bool isJsonCmd = (cmd == "export-index" || cmd == "pdf-info" || cmd == "ink-pull" || cmd == "ink-upsert");
     bool pdfInfoFetch = false;
     bool inkPullLocalOnly = false;
+    std::optional<int64_t> inkPullDeletedSince;
     if (cmd == "export-index") {
         if (args.size() != 2 || args[1].empty()) return usage();
     } else if (cmd == "pdf-info") {
@@ -213,12 +220,17 @@ int main(int argc, char** argv) {
             return usage();
         }
     } else if (cmd == "ink-pull") {
-        if (args.size() == 2 && !args[1].empty()) {
-            inkPullLocalOnly = false;
-        } else if (args.size() == 3 && !args[1].empty() && args[2] == "--local-only") {
-            inkPullLocalOnly = true;
-        } else {
-            return usage();
+        if (args.size() < 2 || args[1].empty()) return usage();
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--local-only") {
+                inkPullLocalOnly = true;
+            } else if (args[i] == "--deleted-since" && i + 1 < args.size() && !inkPullDeletedSince) {
+                const std::string& n = args[++i];
+                if (n.empty() || n.size() > 18 || n.find_first_not_of("0123456789") != std::string::npos) return usage();
+                inkPullDeletedSince = std::atoll(n.c_str());
+            } else {
+                return usage();
+            }
         }
     } else if (cmd == "ink-upsert") {
         if (args.size() != 3 || args[1].empty() || args[2].empty()) return usage();
@@ -335,7 +347,8 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (cmd == "ink-pull") {
-                bool synced = false;
+                bool synced = false, deletedChecked = false;
+                std::vector<std::string> deletedKeys;
                 if (!inkPullLocalOnly && hasCreds) {
                     auto att = lib.attachment(args[1]);
                     if (!att) {
@@ -357,14 +370,25 @@ int main(int argc, char** argv) {
                     if (lib.userId() == 0) lib.setUser(cfg->userId, "");
                     ZoteroApi api(http, cfg->userId, cfg->apiKey);
                     api.setOnWait([](const UserError& e) { std::fprintf(stderr, "%s\n", e.message.c_str()); });
-                    SyncReport rep = SyncEngine(api, lib, att->lib).pullAnnotationsFor(args[1], nullptr);
+                    SyncEngine engine(api, lib, att->lib);
+                    SyncReport rep = engine.pullAnnotationsFor(args[1], nullptr);
                     if (rep.error) {
                         printJsonError(rep.error->message + (rep.error->details.empty() ? "" : ": " + rep.error->details), cfg);
                         return 1;
                     }
                     synced = true;
+                    // A failure of /deleted alone is not the pull's: deleted_checked stays false.
+                    if (inkPullDeletedSince) {
+                        UserError derr;
+                        deletedChecked = engine.pullDeletedAnnotations(args[1], *inkPullDeletedSince, deletedKeys, &derr);
+                        if (!deletedChecked) {
+                            deletedKeys.clear();
+                            std::fprintf(stderr, "deleted: not checked: %s\n",
+                                         scrubSecrets(derr.message, cfg).c_str());
+                        }
+                    }
                 }
-                if (!inkPullJson(lib, args[1], synced, out, &err)) {
+                if (!inkPullJson(lib, args[1], synced, out, &err, deletedChecked, deletedKeys)) {
                     printJsonError(err, cfg);
                     return 1;
                 }

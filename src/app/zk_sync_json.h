@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -28,9 +29,15 @@ bool exportIndexJson(Library& lib, const std::string& outPath, nlohmann::json& s
 bool pdfInfoJson(Library& lib, const std::string& attachmentKey, const EngineEnv& env, bool fetch,
                  const PdfFetcher& fetcher, nlohmann::json& out, std::string* err);
 
+// The CLI's `capabilities` output: {"schema_version":1,"features":[...]}.
+std::string zkSyncCapabilitiesJson();
+
 // Emits all non-deleted ink annotations plus read-only highlight/underline summaries and
 // other_counts for `attachmentKey`.
-bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nlohmann::json& out, std::string* err);
+// `deletedChecked` / `deletedKeys`: whether the server's deletions were read (ink-pull --deleted-since)
+// and every item key it listed; reported as "deleted_checked" / "deleted_keys".
+bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nlohmann::json& out, std::string* err,
+                 bool deletedChecked = false, const std::vector<std::string>& deletedKeys = {});
 
 // Reads `inputJsonPath` safely (non-symlink, <= 10 MiB, valid UTF-8), validates the entire
 // payload, and applies all ink annotation mutations atomically inside a SQLite transaction.

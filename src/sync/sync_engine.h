@@ -72,6 +72,13 @@ public:
     // On-demand annotations: called when a book is opened. Downloads the attachment's
     // annotations and keeps them in sync from then on (from the attachment's own library).
     SyncReport pullAnnotationsFor(const std::string& attachmentKey, std::function<void(const SyncProgress&)> progress);
+    // The /deleted listing since library version `since` (the attachment's own library), applied to
+    // local annotations as a full pull does (clean rows removed, edited ones kept as conflict
+    // copies, tombstones dropped). `keysOut` gets every item key listed. False, nothing applied,
+    // when the request fails or lists more than `kMaxDeletedKeys` items.
+    static constexpr size_t kMaxDeletedKeys = 20000;
+    bool pullDeletedAnnotations(const std::string& attachmentKey, int64_t since, std::vector<std::string>& keysOut,
+                                UserError* err);
     // The "Keep all highlights offline" setting. Off drops the downloaded annotations of books
     // not opened on the Kindle (never local edits or conflicts); on syncs all at the next pull.
     void setAllHighlightsOffline(bool on);

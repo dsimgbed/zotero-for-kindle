@@ -977,3 +977,215 @@ TEST_CASE("zk-sync CLI subprocess: offline --db execution, JSON stdout, exit cod
     CHECK(rUsage.stdoutStr.empty());
     CHECK(rUsage.stderrStr.find("usage:") != std::string::npos);
 }
+
+TEST_CASE("zk-sync capabilities: fixed JSON, no account, library or network") {
+    CHECK(zkSyncCapabilitiesJson() ==
+          R"({"schema_version":1,"features":["ink-pull.deleted-since","ink-upsert.highlight"]})");
+    const char* libDir = std::getenv("ZK_LIB_DIR");
+    const fs::path bin = fs::path(libDir ? libDir : "build-desktop") / "zk-sync";
+    REQUIRE(fs::exists(bin));
+    TempDir tmp("zk-sync-caps");
+    CmdResult r = runProcess({bin.string(), "--config", (tmp.path / "none").string(), "capabilities"});
+    CHECK(r.exitCode == 0);
+    CHECK(r.stdoutStr == zkSyncCapabilitiesJson() + "\n");
+    CmdResult bad = runProcess({bin.string(), "capabilities", "extra"});
+    CHECK(bad.exitCode == 2);
+    // --deleted-since needs a non-negative integer; offline it only reports deleted_checked false.
+    const fs::path dbPath = tmp.path / "t.db";
+    {
+        Db db = Db::open(dbPath.string());
+        Library lib(db);
+        AttachmentRecord pdf;
+        pdf.key = "EFGH5678";
+        pdf.parentKey = "ABCD2345";
+        pdf.contentType = "application/pdf";
+        lib.upsertAttachment(pdf);
+    }
+    CmdResult usage = runProcess({bin.string(), "--db", dbPath.string(), "ink-pull", "EFGH5678", "--deleted-since", "x"});
+    CHECK(usage.exitCode == 2);
+    CmdResult off = runProcess({bin.string(), "--config", (tmp.path / "none").string(), "--db", dbPath.string(),
+                                "ink-pull", "EFGH5678", "--deleted-since", "12"});
+    REQUIRE_MESSAGE(off.exitCode == 0, off.stderrStr);
+    const json jOff = json::parse(off.stdoutStr);
+    CHECK(jOff["deleted_checked"] == false);
+    CHECK(jOff["deleted_keys"] == json::array());
+}
+
+TEST_CASE("zk-sync ink-pull --deleted-since: server deletions applied, dirty edit becomes a conflictOf copy") {
+    FakeZotero server;
+    Db db{Db::open(":memory:")};
+    Library lib{db};
+    WriteGuard guard(server, [&](const std::string& k) { return lib.annotation(k).has_value(); },
+                     [&](const std::string& k) { return lib.attachment(k).has_value(); });
+    ZoteroApi api(guard, 1, "secret-key");
+    api.setSleeper([](int) {});
+    SyncEngine sync(api, lib);
+
+    server.put(FakeZotero::item("BOOK2345", "Test Book"));
+    json pdfAtt = FakeZotero::attachment("PDF23456", "BOOK2345", "md5abc");
+    pdfAtt["contentType"] = "application/pdf";
+    pdfAtt["filename"] = "test.pdf";
+    server.put(pdfAtt);
+    for (const char* k : {"CLEAN234", "DIRTY234", "KEEP2345"})
+        server.put({{"key", k},
+                    {"itemType", "annotation"},
+                    {"parentItem", "PDF23456"},
+                    {"annotationType", "ink"},
+                    {"annotationComment", ""},
+                    {"annotationColor", "#000000"},
+                    {"annotationSortIndex", "00000|000000|00091"},
+                    {"annotationPosition", R"({"pageIndex":0,"width":2,"paths":[[10,10,20,20]]})"},
+                    {"tags", json::array()}});
+    REQUIRE_FALSE(sync.pull([](const SyncProgress&) {}).error);
+    REQUIRE_FALSE(sync.pullAnnotationsFor("PDF23456", nullptr).error);
+    const int64_t since = lib.libraryVersion(kMyLibrary);
+
+    auto dirty = lib.annotation("DIRTY234");
+    REQUIRE(dirty);
+    dirty->comment = "edited here";
+    REQUIRE(lib.editAnnotation(*dirty));
+    server.remove("CLEAN234");
+    server.remove("DIRTY234");
+
+    std::vector<std::string> keys;
+    UserError uerr;
+    REQUIRE(sync.pullDeletedAnnotations("PDF23456", since, keys, &uerr));
+    CHECK(keys == std::vector<std::string>{"CLEAN234", "DIRTY234"});
+    CHECK_FALSE(lib.annotation("CLEAN234").has_value());
+    CHECK_FALSE(lib.annotation("DIRTY234").has_value());
+    CHECK(lib.annotation("KEEP2345").has_value());
+
+    json out;
+    std::string err;
+    REQUIRE_MESSAGE(inkPullJson(lib, "PDF23456", true, out, &err, true, keys), err);
+    CHECK(out["deleted_checked"] == true);
+    CHECK(out["deleted_keys"] == json::array({"CLEAN234", "DIRTY234"}));
+    REQUIRE(out["ink"].size() == 2);
+    int copies = 0;
+    for (const auto& i : out["ink"]) {
+        if (i["key"] == "KEEP2345") {
+            CHECK(i["conflictOf"] == "");
+            CHECK(i["localOnly"] == false);
+        } else {
+            ++copies;
+            CHECK(i["conflictOf"] == "DIRTY234");
+            CHECK(i["localOnly"] == true);
+            CHECK(i["conflict"] == true);
+            CHECK(i["version"] == 0);
+            CHECK(i["comment"] == "edited here");
+        }
+    }
+    CHECK(copies == 1);
+
+    // Not checked: the flag and keys are reported empty.
+    REQUIRE(inkPullJson(lib, "PDF23456", true, out, &err, false, keys));
+    CHECK(out["deleted_checked"] == false);
+    CHECK(out["deleted_keys"] == json::array());
+}
+
+TEST_CASE("zk-sync ink-upsert highlight: create, text fill, update, unchanged, delete, mismatch, dedup") {
+    Db db{Db::open(":memory:")};
+    Library lib{db};
+    AttachmentRecord pdf;
+    pdf.key = "EFGH5678";
+    pdf.parentKey = "ABCD2345";
+    pdf.contentType = "application/pdf";
+    pdf.filename = "sample.pdf";
+    pdf.state = AttachmentRecord::State::Local;
+    pdf.localPath = "tests/data/pdf/sample.pdf";
+    lib.upsertAttachment(pdf);
+    AttachmentRecord uncached;
+    uncached.key = "UNCA5678";
+    uncached.parentKey = "ABCD2345";
+    uncached.contentType = "application/pdf";
+    lib.upsertAttachment(uncached);
+
+    json out;
+    std::string err;
+    auto upsert = [&](const std::string& att, json anns, json del = json::array()) {
+        json payload = {{"schema_version", 1}, {"annotations", std::move(anns)}, {"delete_keys", std::move(del)}};
+        return inkUpsertJsonPayload(lib, att, payload, EngineEnv{}, out, &err);
+    };
+    // "Hamiltonian" on page 2 sits at top-down y 82..95 of a 792 pt page: user y 697..710.
+    const json rectHam = json::array({183.0, 711.0, 258.0, 697.0});  // reversed corners: normalised
+    json hl = {{"type", "highlight"}, {"pageIndex", 1}, {"rects", json::array({rectHam})},
+               {"color", "#FFD400"}, {"comment", "c"}};
+
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({hl})), err);
+    CHECK(out["created"] == 1);
+    const std::string key = out["results"][0]["key"];
+    auto made = lib.annotation(key);
+    REQUIRE(made);
+    CHECK(made->type == "highlight");
+    CHECK(made->color == "#ffd400");
+    CHECK(made->position == R"({"pageIndex":1,"rects":[[183.0,697.0,258.0,711.0]]})");
+    CHECK(made->sortIndex == "00001|000000|00081");
+    CHECK(made->dirty);
+    // Text came from the cached PDF (needs libzk-pdf.so, which the suite builds).
+    CHECK(made->text == "Hamiltonian");
+
+    // Same entry again: dedup by (page, rects, color) without a key; with the key: unchanged.
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({hl})), err);
+    CHECK(out["created"] == 0);
+    CHECK(out["unchanged"] == 1);
+    CHECK(out["results"][0]["key"] == key);
+    json withKey = hl;
+    withKey["key"] = key;
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({withKey})), err);
+    CHECK(out["unchanged"] == 1);
+    CHECK(lib.annotation(key)->text == "Hamiltonian");  // empty text keeps what is there
+
+    // Update: new rects (text re-read), new comment; explicit text wins.
+    json upd = withKey;
+    upd["rects"] = json::array({json::array({72.0, 697.0, 120.0, 711.0})});
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({upd})), err);
+    CHECK(out["updated"] == 1);
+    CHECK(lib.annotation(key)->text == "Chapter");
+    upd["text"] = "given";
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({upd})), err);
+    CHECK(out["updated"] == 1);
+    CHECK(lib.annotation(key)->text == "given");
+
+    // Uncached PDF: text stays empty. Client key accepted.
+    json other = hl;
+    other["key"] = "CLNT2345";
+    REQUIRE_MESSAGE(upsert("UNCA5678", json::array({other})), err);
+    CHECK(out["created"] == 1);
+    CHECK(lib.annotation("CLNT2345")->text == "");
+
+    // Type mismatch rejects the whole call: ink entry on a highlight key, highlight entry on ink.
+    json inkOnHl = {{"key", key}, {"pageIndex", 1}, {"width", 2.0}, {"paths", json::array({json::array({1.0, 2.0, 3.0, 4.0})})}};
+    CHECK_FALSE(upsert("EFGH5678", json::array({inkOnHl})));
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({{{"key", "INKK2345"}, {"pageIndex", 0}, {"width", 2.0},
+                                                      {"paths", json::array({json::array({1.0, 2.0, 3.0, 4.0})})}}})), err);
+    json hlOnInk = hl;
+    hlOnInk["key"] = "INKK2345";
+    CHECK_FALSE(upsert("EFGH5678", json::array({hlOnInk})));
+    CHECK(err.find("not a highlight") != std::string::npos);
+
+    // Validation.
+    json bad = hl;
+    bad["rects"] = json::array({json::array({1.0, 2.0, 3.0})});
+    CHECK_FALSE(upsert("EFGH5678", json::array({bad})));
+    bad = hl;
+    bad["paths"] = json::array({json::array({1.0, 2.0})});
+    CHECK_FALSE(upsert("EFGH5678", json::array({bad})));
+    bad = hl;
+    bad["type"] = "underline";
+    CHECK_FALSE(upsert("EFGH5678", json::array({bad})));
+    bad = hl;
+    bad["rects"] = json::array();
+    for (int i = 0; i < 2001; ++i) bad["rects"].push_back(json::array({1.0, 1.0, 2.0, 2.0}));
+    CHECK_FALSE(upsert("EFGH5678", json::array({bad})));
+    bad = hl;
+    bad["rects"] = json::array({json::array({1.0, 2.0, "x", 4.0})});
+    CHECK_FALSE(upsert("EFGH5678", json::array({bad})));
+
+    // Delete by empty rects, and via delete_keys (ink or highlight).
+    json del = {{"type", "highlight"}, {"key", key}, {"pageIndex", 1}, {"rects", json::array()}};
+    REQUIRE_MESSAGE(upsert("EFGH5678", json::array({del})), err);
+    CHECK(out["deleted"] == 1);
+    CHECK_FALSE(lib.annotation(key).has_value());  // never sent: simply gone
+    REQUIRE_MESSAGE(upsert("UNCA5678", json::array(), json::array({"CLNT2345"})), err);
+    CHECK(out["deleted"] == 1);
+}

@@ -1,6 +1,7 @@
 #include "app/zk_sync_json.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -135,6 +136,40 @@ std::string formatCanonicalInkPos(const CanonicalInkPos& p) {
         jpaths.push_back(std::move(js));
     }
     return json{{"pageIndex", p.pageIndex}, {"paths", std::move(jpaths)}, {"width", p.width}}.dump();
+}
+
+using HlRects = std::vector<std::array<double, 4>>;
+
+constexpr size_t kMaxHighlightRects = 2000;
+
+bool readHighlightRect(const json& r, std::array<double, 4>& out) {
+    if (!r.is_array() || r.size() != 4) return false;
+    double c[4];
+    for (size_t i = 0; i < 4; ++i)
+        if (!readFiniteDouble(r[i], c[i])) return false;
+    out = {cleanRound2(std::min(c[0], c[2])), cleanRound2(std::min(c[1], c[3])), cleanRound2(std::max(c[0], c[2])),
+           cleanRound2(std::max(c[1], c[3]))};
+    return true;
+}
+
+// A stored highlight position {pageIndex, rects} in canonical (normalised, rounded) form.
+bool parseCanonicalHlPos(const std::string& raw, int& pageIndex, HlRects& rects) {
+    const json j = json::parse(raw, nullptr, false);
+    if (!j.is_object() || !j.contains("pageIndex") || !readIntInRange(j["pageIndex"], 0, 1'000'000, pageIndex)) return false;
+    if (!j.contains("rects") || !j["rects"].is_array()) return false;
+    rects.clear();
+    for (const auto& r : j["rects"]) {
+        std::array<double, 4> q;
+        if (!readHighlightRect(r, q)) return false;
+        rects.push_back(q);
+    }
+    return true;
+}
+
+std::string formatCanonicalHlPos(int pageIndex, const HlRects& rects) {
+    json jr = json::array();
+    for (const auto& r : rects) jr.push_back({r[0], r[1], r[2], r[3]});
+    return json{{"pageIndex", pageIndex}, {"rects", std::move(jr)}}.dump();
 }
 
 std::string computeInkSortIndex(int pageIndex, const std::vector<std::vector<double>>& paths,
@@ -398,7 +433,12 @@ bool pdfInfoJson(Library& lib, const std::string& attachmentKey, const EngineEnv
     return true;
 }
 
-bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nlohmann::json& out, std::string* err) {
+std::string zkSyncCapabilitiesJson() {
+    return R"({"schema_version":1,"features":["ink-pull.deleted-since","ink-upsert.highlight"]})";
+}
+
+bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nlohmann::json& out, std::string* err,
+                 bool deletedChecked, const std::vector<std::string>& deletedKeys) {
     if (!isAttachmentKeyFormat(attachmentKey)) {
         setErr(err, "invalid attachment key");
         return false;
@@ -454,6 +494,8 @@ bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nl
                 {"pageLabel", a.pageLabel},
                 {"dirty", a.dirty},
                 {"conflict", a.conflict},
+                {"conflictOf", a.conflictOf},
+                {"localOnly", a.conflict && a.version == 0 && !a.dirty},
                 {"dateModified", a.dateModified},
             });
         } else if (a.type == "highlight" || a.type == "underline") {
@@ -494,6 +536,8 @@ bool inkPullJson(Library& lib, const std::string& attachmentKey, bool synced, nl
         {"schema_version", kZkSyncJsonSchemaVersion},
         {"attachment_key", att->key},
         {"synced", synced},
+        {"deleted_checked", deletedChecked},
+        {"deleted_keys", deletedChecked ? deletedKeys : std::vector<std::string>{}},
         {"ink", std::move(jInk)},
         {"highlights", std::move(jHighlights)},
         {"other_counts", {{"note", noteCount}, {"image", imageCount}, {"text", textCount}}},
@@ -552,6 +596,10 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
     struct ParsedEntry {
         size_t index = 0;
         std::string key;
+        bool hl = false;   // "type": "highlight"
+        bool del = false;  // no paths (ink) / no rects (highlight): remove the annotation
+        HlRects rects;
+        std::string text;
         CanonicalInkPos pos;
         std::string color;
         std::string comment;
@@ -601,11 +649,58 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
             return false;
         }
 
-        if (!item.contains("paths") || !item["paths"].is_array()) {
+        if (item.contains("type") && !item["type"].is_null()) {
+            if (!item["type"].is_string() ||
+                (item["type"].get<std::string>() != "ink" && item["type"].get<std::string>() != "highlight")) {
+                setErr(err, prefix + "'type' must be \"ink\" or \"highlight\"");
+                return false;
+            }
+            e.hl = item["type"].get<std::string>() == "highlight";
+        }
+
+        if (e.hl) {
+            if (item.contains("paths") && !item["paths"].is_null() &&
+                (!item["paths"].is_array() || !item["paths"].empty())) {
+                setErr(err, prefix + "'paths' must be absent or empty for a highlight");
+                return false;
+            }
+            if (!item.contains("rects") || !item["rects"].is_array()) {
+                setErr(err, prefix + "'rects' must be an array");
+                return false;
+            }
+            if (item["rects"].size() > kMaxHighlightRects) {
+                setErr(err, prefix + "'rects' has more than 2000 entries");
+                return false;
+            }
+            for (size_t r = 0; r < item["rects"].size(); ++r) {
+                std::array<double, 4> q;
+                if (!readHighlightRect(item["rects"][r], q)) {
+                    setErr(err, prefix + "rects[" + std::to_string(r) + "] must be 4 finite numbers");
+                    return false;
+                }
+                e.rects.push_back(q);
+            }
+            e.del = e.rects.empty();
+            if (item.contains("text") && !item["text"].is_null()) {
+                if (!item["text"].is_string()) {
+                    setErr(err, prefix + "'text' must be a string");
+                    return false;
+                }
+                e.text = item["text"].get<std::string>();
+                if (!validUtf8NoNul(e.text, 65536)) {
+                    setErr(err, prefix + "'text' must be valid UTF-8 without NUL and <= 65536 bytes");
+                    return false;
+                }
+            }
+        } else if (item.contains("rects") && !item["rects"].is_null() &&
+                   (!item["rects"].is_array() || !item["rects"].empty())) {
+            setErr(err, prefix + "'rects' is only for highlights");
+            return false;
+        } else if (!item.contains("paths") || !item["paths"].is_array()) {
             setErr(err, prefix + "'paths' must be an array");
             return false;
         }
-        for (size_t s = 0; s < item["paths"].size(); ++s) {
+        for (size_t s = 0; !e.hl && s < item["paths"].size(); ++s) {
             const auto& stroke = item["paths"][s];
             if (!stroke.is_array() || stroke.size() < 2 || (stroke.size() % 2) != 0) {
                 setErr(err, prefix + "paths[" + std::to_string(s) + "] must be an even-length array of >= 2 numbers");
@@ -624,7 +719,8 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
             e.pos.paths.push_back(std::move(pts));
         }
 
-        if (!e.pos.paths.empty()) {
+        if (!e.hl) e.del = e.pos.paths.empty();
+        if (!e.del && !e.hl) {
             double w = 0.0;
             if (!item.contains("width") || !readFiniteDouble(item["width"], w) || w <= 0.0 || w > 200.0) {
                 setErr(err, prefix + "'width' must be a finite number in (0, 200]");
@@ -713,7 +809,7 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
             }
             e.sortIndexProvided = !e.sortIndex.empty();
         }
-        if (!e.sortIndexProvided && !e.pos.paths.empty()) needPdfGeomForSort = true;
+        if (!e.sortIndexProvided && !e.del) needPdfGeomForSort = true;
 
         entries.push_back(std::move(e));
     }
@@ -748,19 +844,19 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                     setErr(err, "annotation '" + e.key + "' belongs to a different attachment");
                     return false;
                 }
-                if (existing->type != "ink") {
-                    setErr(err, "annotation '" + e.key + "' is not an ink annotation");
+                if (existing->type != (e.hl ? "highlight" : "ink")) {
+                    setErr(err, "annotation '" + e.key + "' is not " + (e.hl ? "a highlight" : "an ink") + " annotation");
                     return false;
                 }
                 if (!lib.annotationEditable(*existing)) {
                     setErr(err, "annotation '" + e.key + "' is not editable");
                     return false;
                 }
-                if (!e.pos.paths.empty() && existing->deletedHere) {
+                if (!e.del && existing->deletedHere) {
                     setErr(err, "annotation '" + e.key + "' is tombstoned and cannot be updated");
                     return false;
                 }
-            } else if (!e.pos.paths.empty()) {
+            } else if (!e.del) {
                 if (lib.objectVersion(e.key) > 0 || lib.libraryOf(e.key).has_value()) {
                     setErr(err, "key '" + e.key + "' collides with an existing library object");
                     return false;
@@ -770,7 +866,7 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                     return false;
                 }
             }
-        } else if (!e.pos.paths.empty()) {
+        } else if (!e.del) {
             if (!lib.libraryEditable(att->lib)) {
                 setErr(err, "target library is not editable");
                 return false;
@@ -785,8 +881,8 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
             setErr(err, "delete_keys: annotation '" + dk + "' belongs to a different attachment");
             return false;
         }
-        if (existing->type != "ink") {
-            setErr(err, "delete_keys: annotation '" + dk + "' is not an ink annotation");
+        if (existing->type != "ink" && existing->type != "highlight") {
+            setErr(err, "delete_keys: annotation '" + dk + "' is not an ink or highlight annotation");
             return false;
         }
         if (!lib.annotationEditable(*existing)) {
@@ -803,7 +899,14 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
         if (inspectPdfPages(att->localPath, env, pdfPages, &ignored)) pdfPagesPtr = &pdfPages;
     }
     for (auto& e : entries) {
-        if (!e.pos.paths.empty()) {
+        if (e.hl && !e.del) {
+            e.canonicalPosition = formatCanonicalHlPos(e.pos.pageIndex, e.rects);
+            if (!e.sortIndexProvided) {
+                std::vector<std::vector<double>> corners;  // every rect's four corners, for the top-most display y
+                for (const auto& r : e.rects) corners.push_back({r[0], r[1], r[2], r[1], r[0], r[3], r[2], r[3]});
+                e.sortIndex = computeInkSortIndex(e.pos.pageIndex, corners, pdfPagesPtr);
+            }
+        } else if (!e.del) {
             e.canonicalPosition = formatCanonicalInkPos(e.pos);
             if (!e.sortIndexProvided) e.sortIndex = computeInkSortIndex(e.pos.pageIndex, e.pos.paths, pdfPagesPtr);
         }
@@ -820,7 +923,22 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
         std::vector<std::string> tags;
     };
     std::vector<ExistingInk> existingInks;
+    struct ExistingHl {
+        std::string key, color;
+        int64_t version = 0;
+        bool dirty = false;
+        int pageIndex = 0;
+        HlRects rects;
+    };
+    std::vector<ExistingHl> existingHls;
     for (const auto& a : lib.annotationsFor(attachmentKey)) {
+        if (a.type == "highlight" && !a.deletedHere) {
+            ExistingHl h{a.key, "", a.version, a.dirty, 0, {}};
+            if (!parseCanonicalHlPos(a.position, h.pageIndex, h.rects)) continue;
+            if (!normalizeHexColor(a.color, h.color)) h.color = a.color;
+            existingHls.push_back(std::move(h));
+            continue;
+        }
         if (a.type != "ink" || a.deletedHere) continue;
         CanonicalInkPos p;
         if (!parseCanonicalInkPos(a.position, p)) continue;
@@ -835,12 +953,21 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
     int created = 0, updated = 0, deleted = 0, unchanged = 0;
     json results = json::array();
 
+    // A highlight's text, when the caller gave none: read from the cached PDF under its rects
+    // (empty when the file is not cached or the text can't be read).
+    const bool pdfCached = att->contentType == "application/pdf" && attachmentIsCachedOnDisk(*att);
+    auto textFor = [&](const ParsedEntry& e) -> std::string {
+        if (!e.text.empty() || !pdfCached) return e.text;
+        std::string t;
+        return pdfTextInRects(att->localPath, e.pos.pageIndex, e.rects, t) ? t : std::string();
+    };
+
     auto tx = lib.begin();
     for (const auto& e : entries) {
         if (!e.key.empty()) {
             auto existing = lib.annotation(e.key);
             if (existing) {
-                if (e.pos.paths.empty()) {
+                if (e.del) {
                     if (existing->deletedHere) {
                         ++unchanged;
                         results.push_back({{"index", e.index}, {"key", e.key}, {"action", "unchanged"},
@@ -859,12 +986,22 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                 } else {
                     CanonicalInkPos oldPos;
                     std::string oldColor;
-                    const bool posMatches = parseCanonicalInkPos(existing->position, oldPos) && oldPos == e.pos;
+                    int oldPage = 0;
+                    HlRects oldRects;
+                    bool posMatches = false;
+                    std::string newText;
+                    if (e.hl) {
+                        posMatches = parseCanonicalHlPos(existing->position, oldPage, oldRects) &&
+                                     oldPage == e.pos.pageIndex && oldRects == e.rects;
+                        newText = e.text.empty() && posMatches ? existing->text : textFor(e);
+                    } else {
+                        posMatches = parseCanonicalInkPos(existing->position, oldPos) && oldPos == e.pos;
+                    }
                     const bool colorMatches =
                         (normalizeHexColor(existing->color, oldColor) ? oldColor : existing->color) == e.color;
                     const bool identical = posMatches && colorMatches && existing->comment == e.comment &&
                                            existing->tags == e.tags && existing->pageLabel == e.pageLabel &&
-                                           existing->sortIndex == e.sortIndex;
+                                           existing->sortIndex == e.sortIndex && (!e.hl || existing->text == newText);
                     if (identical) {
                         ++unchanged;
                         results.push_back({{"index", e.index}, {"key", e.key}, {"action", "unchanged"},
@@ -877,6 +1014,7 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                         edited.tags = e.tags;
                         edited.pageLabel = e.pageLabel;
                         edited.sortIndex = e.sortIndex;
+                        if (e.hl) edited.text = newText;
                         if (!lib.editAnnotation(edited)) {
                             setErr(err, "failed to update annotation '" + e.key + "'");
                             return false;
@@ -889,7 +1027,7 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                     }
                 }
             } else {
-                if (e.pos.paths.empty()) {
+                if (e.del) {
                     ++unchanged;
                     results.push_back({{"index", e.index}, {"key", e.key}, {"action", "unchanged"},
                                        {"version", 0}, {"dirty", false}});
@@ -897,7 +1035,8 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                     AnnotationRecord a;
                     a.key = e.key;
                     a.parentKey = attachmentKey;
-                    a.type = "ink";
+                    a.type = e.hl ? "highlight" : "ink";
+                    if (e.hl) a.text = textFor(e);
                     a.position = e.canonicalPosition;
                     a.color = e.color;
                     a.comment = e.comment;
@@ -917,28 +1056,41 @@ bool inkUpsertJsonPayload(Library& lib, const std::string& attachmentKey, const 
                 }
             }
         } else {
-            if (e.pos.paths.empty()) {
+            if (e.del) {
                 ++unchanged;
                 results.push_back({{"index", e.index}, {"key", ""}, {"action", "unchanged"},
                                    {"version", 0}, {"dirty", false}});
             } else {
-                const ExistingInk* match = nullptr;
-                for (const auto& ex : existingInks) {
-                    if (matchedKeyless.count(ex.key)) continue;
-                    if (ex.pos == e.pos && ex.color == e.color && ex.comment == e.comment && ex.tags == e.tags) {
-                        match = &ex;
-                        break;
+                std::string matchKey;
+                int64_t matchVersion = 0;
+                bool matchDirty = false, matched = false;
+                if (e.hl) {
+                    for (const auto& ex : existingHls) {
+                        if (matchedKeyless.count(ex.key)) continue;
+                        if (ex.pageIndex == e.pos.pageIndex && ex.rects == e.rects && ex.color == e.color) {
+                            matchKey = ex.key, matchVersion = ex.version, matchDirty = ex.dirty, matched = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for (const auto& ex : existingInks) {
+                        if (matchedKeyless.count(ex.key)) continue;
+                        if (ex.pos == e.pos && ex.color == e.color && ex.comment == e.comment && ex.tags == e.tags) {
+                            matchKey = ex.key, matchVersion = ex.version, matchDirty = ex.dirty, matched = true;
+                            break;
+                        }
                     }
                 }
-                if (match) {
-                    matchedKeyless.insert(match->key);
+                if (matched) {
+                    matchedKeyless.insert(matchKey);
                     ++unchanged;
-                    results.push_back({{"index", e.index}, {"key", match->key}, {"action", "unchanged"},
-                                       {"version", match->version}, {"dirty", match->dirty}});
+                    results.push_back({{"index", e.index}, {"key", matchKey}, {"action", "unchanged"},
+                                       {"version", matchVersion}, {"dirty", matchDirty}});
                 } else {
                     AnnotationRecord a;
                     a.parentKey = attachmentKey;
-                    a.type = "ink";
+                    a.type = e.hl ? "highlight" : "ink";
+                    if (e.hl) a.text = textFor(e);
                     a.position = e.canonicalPosition;
                     a.color = e.color;
                     a.comment = e.comment;

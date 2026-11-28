@@ -257,4 +257,28 @@ bool inspectPdfPages(const std::string& path, const EngineEnv& env, std::vector<
     return inspectPdfPagesFallback(path, env, out, err);
 }
 
+bool pdfTextInRects(const std::string& path, int pageIndex, const std::vector<std::array<double, 4>>& rects,
+                    std::string& textOut) {
+    if (rects.empty() || pageIndex < 0) return false;
+    std::vector<double> flat;
+    for (const auto& r : rects) flat.insert(flat.end(), r.begin(), r.end());
+    for (const auto& d : moduleDirs()) {
+        const fs::path p = d / "libzk-pdf.so";
+        std::error_code ec;
+        if (!fs::exists(p, ec)) continue;
+        void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) continue;
+        auto fn = reinterpret_cast<ZkPdfTextFn>(dlsym(h, "zk_pdf_text_in_rects"));
+        if (!fn) continue;
+        std::vector<char> buf(16384);
+        char errBuf[256] = "";
+        if (!fn(path.c_str(), pageIndex, flat.data(), static_cast<int>(rects.size()), buf.data(), buf.size(), errBuf,
+                sizeof errBuf))
+            return false;
+        textOut = buf.data();
+        return true;
+    }
+    return false;
+}
+
 }  // namespace zk
